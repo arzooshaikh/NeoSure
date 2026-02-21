@@ -1,0 +1,154 @@
+-- ============================================================
+--  NeoSure — ANC Risk Intelligence
+--  Database: neosure_db
+--  Table:    anc_worker_registrations
+--  Purpose:  Stores every account created via the signup form.
+--            Records are NEVER deleted — only appended (INSERT).
+-- ============================================================
+
+CREATE DATABASE IF NOT EXISTS neosure_db
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE neosure_db;
+
+-- ============================================================
+--  Main registration table
+--  Every field maps 1-to-1 with the signup form inputs.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS anc_worker_registrations (
+  -- Auto-incremented surrogate PK (row number)
+  id                INT UNSIGNED     NOT NULL AUTO_INCREMENT,
+
+  -- ── Step 1: Personal & ANC Details ──────────────────────
+  first_name        VARCHAR(100)     NOT NULL,
+  last_name         VARCHAR(100)     NOT NULL,
+  age               TINYINT UNSIGNED NOT NULL,          -- 18–70
+  gender            ENUM('Female','Male','Other','Prefer not to say') NOT NULL,
+  date_of_birth     DATE             NOT NULL,
+  email             VARCHAR(255)     NOT NULL,
+  address           TEXT             NOT NULL,
+  anc_worker_id     VARCHAR(30)      NOT NULL UNIQUE,   -- ANM/KA/BLR/2024/0178
+
+  -- ── Parsed components of ANC Worker ID ──────────────────
+  state_code        CHAR(2)          GENERATED ALWAYS AS (SUBSTRING_INDEX(SUBSTRING_INDEX(anc_worker_id,'/',3),'/',-1)) STORED,
+  district_code     CHAR(3)          GENERATED ALWAYS AS (SUBSTRING_INDEX(SUBSTRING_INDEX(anc_worker_id,'/',4),'/',-1)) STORED,
+  joining_year      YEAR             GENERATED ALWAYS AS (CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(anc_worker_id,'/',5),'/',-1) AS UNSIGNED)) STORED,
+  serial_number     CHAR(4)          GENERATED ALWAYS AS (SUBSTRING_INDEX(anc_worker_id,'/',-1)) STORED,
+
+  -- ── Step 2: Security ────────────────────────────────────
+  password_hash     VARCHAR(255)     NOT NULL,          -- bcrypt hash, NEVER plain text
+
+  -- ── Audit timestamps ────────────────────────────────────
+  registered_at     TIMESTAMP        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_login        TIMESTAMP        NULL,
+  is_active         BOOLEAN          NOT NULL DEFAULT TRUE,
+
+  PRIMARY KEY (id)
+) ENGINE=InnoDB
+  DEFAULT CHARSET=utf8mb4
+  COLLATE=utf8mb4_unicode_ci
+  COMMENT='ANC Worker account registrations — append-only, never delete';
+
+-- ============================================================
+--  Indexes for fast lookups
+-- ============================================================
+CREATE INDEX idx_anc_worker_id   ON anc_worker_registrations (anc_worker_id);
+CREATE INDEX idx_email           ON anc_worker_registrations (email);
+CREATE INDEX idx_state_district  ON anc_worker_registrations (state_code, district_code);
+CREATE INDEX idx_registered_at   ON anc_worker_registrations (registered_at);
+
+-- ============================================================
+--  View: Human-readable registration log (no password hash)
+-- ============================================================
+CREATE OR REPLACE VIEW vw_registration_log AS
+SELECT
+  id,
+  CONCAT(first_name, ' ', last_name)  AS full_name,
+  anc_worker_id,
+  state_code,
+  district_code,
+  joining_year,
+  serial_number,
+  gender,
+  age,
+  date_of_birth,
+  email,
+  address,
+  is_active,
+  registered_at,
+  last_login
+FROM anc_worker_registrations
+ORDER BY registered_at DESC;
+
+-- ============================================================
+--  Stored Procedure: Register a new ANC Worker
+--  Call this from your PHP/Node backend instead of raw INSERT
+-- ============================================================
+DELIMITER $$
+
+CREATE PROCEDURE sp_register_anc_worker (
+  IN p_first_name    VARCHAR(100),
+  IN p_last_name     VARCHAR(100),
+  IN p_age           TINYINT UNSIGNED,
+  IN p_gender        VARCHAR(30),
+  IN p_dob           DATE,
+  IN p_email         VARCHAR(255),
+  IN p_address       TEXT,
+  IN p_anc_worker_id VARCHAR(30),
+  IN p_password_hash VARCHAR(255),
+  OUT p_new_id       INT UNSIGNED,
+  OUT p_status       VARCHAR(50)
+)
+BEGIN
+  DECLARE EXIT HANDLER FOR 1062   -- Duplicate entry
+  BEGIN
+    SET p_new_id = 0;
+    SET p_status = 'DUPLICATE_ID';
+  END;
+
+  INSERT INTO anc_worker_registrations
+    (first_name, last_name, age, gender, date_of_birth,
+     email, address, anc_worker_id, password_hash)
+  VALUES
+    (p_first_name, p_last_name, p_age, p_gender, p_dob,
+     p_email, p_address, p_anc_worker_id, p_password_hash);
+
+  SET p_new_id = LAST_INSERT_ID();
+  SET p_status = 'SUCCESS';
+END$$
+
+DELIMITER ;
+
+-- ============================================================
+--  Stored Procedure: Update last_login timestamp
+-- ============================================================
+DELIMITER $$
+
+CREATE PROCEDURE sp_update_last_login (IN p_anc_worker_id VARCHAR(30))
+BEGIN
+  UPDATE anc_worker_registrations
+  SET last_login = CURRENT_TIMESTAMP
+  WHERE anc_worker_id = p_anc_worker_id;
+END$$
+
+DELIMITER ;
+
+-- ============================================================
+--  Sample query: View all registrations newest first
+-- ============================================================
+-- SELECT * FROM vw_registration_log;
+
+-- ============================================================
+--  Sample query: Count registrations by state
+-- ============================================================
+-- SELECT state_code, COUNT(*) AS total
+-- FROM anc_worker_registrations
+-- GROUP BY state_code
+-- ORDER BY total DESC;
+
+-- ============================================================
+--  NOTE: There is NO DELETE or TRUNCATE command in this file.
+--  The table is strictly append-only to preserve full audit
+--  history of every ANC Worker who has ever registered.
+-- ============================================================
